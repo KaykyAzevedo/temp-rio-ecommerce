@@ -1,11 +1,13 @@
-# Espelho SOLIDCON: produtos
+# Espelho SOLIDCON: produtos e vendas
 
 Windows PowerShell **5.1**, sem instalar módulos. No servidor interno, faz
-somente estes dois GETs sequenciais a cada 30 minutos, nesta ordem:
+estes dois GETs de estoque a cada 30 minutos, nesta ordem:
 
 1. `http://localhost:5100/api/Produto/GetProdutos?ativo=true&estoque=true`
 2. `http://localhost:5100/api/Produto/GetProdutos?ativo=true&estoque=false`
 
+Após o estoque, tenta vendas de hoje e ontem no endpoint resumo-produtos-data,
+com filial 4 e data gerada pelo script (seção 018 abaixo).
 As queries são fixas no código. Aceita também `127.0.0.1`, sempre porta 5100,
 sem proxy nem redirecionamentos. Não envia nada ao ERP nem modifica o site.
 `estoque=true` filtra saldo >0; `estoque=false` filtra saldo <=0.
@@ -39,16 +41,21 @@ conta da tarefa e administradores; não use transcrição PowerShell com segredo
 Deixe `modo="teste"`: os campos Supabase podem continuar como placeholders.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File C:\TempRio\solidcon\sync-produtos.ps1 -Config C:\TempRio\solidcon\config.json -ArquivoEntrada C:\caminho\com-saldo.json -ArquivoEntradaSemSaldo C:\caminho\sem-saldo.json
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File C:\TempRio\solidcon\sync-produtos.ps1 -Config C:\TempRio\solidcon\config.json -ArquivoEntrada C:\caminho\com-saldo.json -ArquivoEntradaSemSaldo C:\caminho\sem-saldo.json -ArquivoVendas C:\caminho\vendas-por-dia.json
 ```
 
-Informe **os dois arquivos ou nenhum**; uso parcial é recusado sem GET.
+Informe **os dois arquivos de estoque ou nenhum**; uso parcial é recusado sem GET.
+Para teste totalmente offline, inclua também -ArquivoVendas; sem ele, as vendas
+são marcadas como falha quando há arquivos de estoque (não faz GET implícito).
 Sem arquivos, faz os dois GETs locais. Arquivos locais são permitidos somente
 em modo teste. Em teste **não faz nenhuma chamada ao Supabase**, nem login nem
 log de falha. Produz `produtos-normalizados.json`,
 `resumo.json` e `ultimo-ok-teste.json` em `pastaSaida`. Saídas de teste são
 substituídas em cada sucesso; log tem rotação de 1 MiB e três arquivos antigos.
-Exit 0 = sucesso; exit 1 = falha. Não há senha/token nos logs.
+Exit 0 = estoque e vendas OK; exit 1 = configuração/mutex/estoque falhou;
+exit 3 = estoque OK e vendas falhou. Se ambos falharem, prevalece 1.
+Em backfill, 0 = vendas OK, 3 = falha de vendas, 1 = inicialização inválida.
+Não há senha/token nos logs.
 
 Em sobreposição, grava somente `resumo-rejeitado.json` e diagnóstico no log,
 preservando payload/resumo de sucesso/estado anteriores. As contagens são por
@@ -153,7 +160,87 @@ Execute **no servidor**, com a identidade que tem acesso à pasta externa:
 schtasks /Create /TN "TempRio SOLIDCON produtos" /SC MINUTE /MO 30 /RU "SYSTEM" /TR "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\TempRio\solidcon\sync-produtos.ps1 -Config C:\TempRio\solidcon\config.json" /F
 ```
 
-O comando usa a conta atual; para rodar sem sessão aberta, configure a conta
+O comando usa SYSTEM; para outra identidade, configure a conta
 e a execução independente de login no Agendador de Tarefas. Não coloque senha
 na linha de comando. Comece agendando em teste; confira saída e Last Run Result
 antes de habilitar real. Nenhuma tarefa foi criada nesta entrega.
+
+## 018 — Vendas: hoje/ontem e carga inicial manual
+
+Entrega ainda **não implantada**. Aguardar revisão e o retorno da usuária.
+No futuro, aplicar primeiro 018 e só depois substituir o script do servidor,
+preservando cópia anterior. Configuração externa e agendamento não mudam.
+
+Única rota adicional autorizada, somente GET, loopback:5100, sem proxy/redirect:
+
+```text
+/api/Vendas/resumo-produtos-data?idFilial=4&data=YYYY-MM-DD
+```
+
+No ciclo normal, roda APÓS estoque, sucesso ou falha. Faz um GET e uma RPC por
+dia (hoje e ontem em São Paulo), com UUID/coleta próprios. Falha de um dia não
+impede tentar o outro. Erros de GET/normalização/RPC ficam em `ERRO vendas ...`;
+nunca apagam nem desfazem estoque já salvo. Falhas antes da RPC não fingem
+resposta vazia nem criam log remoto de sucesso.
+
+Enriquece usando as duas respostas GetProdutos já coletadas, por EAN/código
+interno/cdProduto. Pote em processo=1, CX24=24, CX48=48; demais=outro/NULL.
+Reconhece a categoria de pote com o U+FFFD real da API, sem corrigir textos.
+EAN13 de pote usa a base de 12 dígitos; GTIN14 de caixa usa posições 2..13.
+Catálogo ausente/inválido ou item sem correspondência: nome/categoria/família/
+fator NULL, formato outro. Receita é sempre mantida; os potes equivalentes
+incluem apenas os fatores conhecidos. Nenhuma embalagem é inferida só pelo EAN.
+
+Dinheiro usa centavos, arredondamento de metade para longe de zero; qtd pode
+ser fracionária. Agrega linhas repetidas por EAN/dia. idProduto int64 ou EAN
+textual continua texto, preservando zeros existentes. qtDesconto não é valor
+monetário: desconto vem de vlDescontoPromocaoCombinada.
+
+Em teste grava envelopes `vendas-hoje.json` e `vendas-ontem.json`:
+dia/coleta/UUID, itens normalizados, linhas, total centavos, potes conhecidos e
+contagem sem catálogo. `vendas-resumo.json` soma o período. Nenhuma chamada ao
+Supabase em teste. Os arquivos continuam fora do repo e são ignorados no Git.
+
+### Backfill manual (não executar agora)
+
+`-BackfillDias N` aceita 1..400, incluindo hoje, mais antigo primeiro. É só vendas:
+não chama a RPC de estoque nem altera seu estado; os dois GETs de produtos
+servem apenas ao enriquecimento. Pausa 700ms entre GETs de dias, não entre
+leituras de arquivo; mantém o mesmo mutex global durante todo o lote.
+Continuar após erro não significa sucesso: exit 3 se algum dia falhou.
+
+```powershell
+# Futuro, no servidor, depois da revisao/018: consulta ERP e envia ao Supabase.
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File C:\TempRio\solidcon\sync-produtos.ps1 -Config C:\TempRio\solidcon\config.json -BackfillDias 180
+```
+
+Para teste **sem rede**, modo teste, passando os três arquivos:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\integracao\solidcon\sync-produtos.ps1 -Config C:\TempRio\solidcon\config-teste.json -ArquivoEntrada C:\amostras\estoque-true.json -ArquivoEntradaSemSaldo C:\amostras\estoque-false.json -ArquivoVendas C:\amostras\vendas-por-dia.json -BackfillDias 180
+```
+
+Backfill em teste grava `vendas-YYYY-MM-DD.json` para cada data e resumo geral.
+ArquivoVendas aceita array histórico dia/ean/qtd/valor/valor_bruto/desconto ou
+array bruto da API com dtCupom/idProduto/qtItem/valores. Datas fora do período
+solicitado não entram na saída. Dias sem linhas no arquivo são tratados como
+vazios somente nesse teste; o arquivo não informa falhas da coleta original.
+Todos os arquivos de entrada são recusados em modo real.
+
+### Resultado da amostra e limites
+
+Amostra real de 180 dias conferida linha a linha (totais, unidades, potes e
+formatos idênticos à origem; valores comerciais ficam fora do repositório, que
+é público). Identificadores sem catálogo: receita preservada,
+formato outro. Esses potes não foram estimados.
+
+Parser/execução PS5.1, regressão estoque e fluxos simulados passaram, sem HTTP
+real. PostgreSQL18 local: substituição, vazio, ordem/UUID, RLS, views e rollback
+após DELETE testados; carga completa local bateu nas três views.
+Nenhuma alteração em Supabase, ERP, tarefa ou arquivo do servidor.
+
+A RPC rejeita [] se já há linhas naquele dia; não há override nesta fase.
+Troca de coleta antiga/UUID repetido também é recusada. SQL/logs não dependem
+do estado local de estoque. DDL/rollback completos: seção 018 de
+admin/migracoes/LEIAME.md. Ao desfazer 018, restaurar também o script pré-018;
+caso contrário, estoque continua e vendas sinalizam exit 3.
