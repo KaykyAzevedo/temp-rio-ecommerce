@@ -356,7 +356,7 @@
                   vendasRegiao: [], vendasProduto: [] };
 
     var ABAS = ['dashboard', 'pedidos', 'clientes', 'historico', 'vendas',
-                'espera', 'vitrine', 'regioes', 'visitas', 'solidcon'];
+                'espera', 'vitrine', 'regioes', 'visitas', 'solidcon', 'vendassolid'];
 
     /* Filtros globais: afetam Pedidos, Clientes e Dashboard de vendas — as
      * três telas que mostram linha a linha, em vez de um agregado já pronto
@@ -403,6 +403,7 @@
         $('#btn-atualizar').addEventListener('click', function () {
             carregar();
             if (abaAtual === 'solidcon') carregarSolidcon();
+            if (abaAtual === 'vendassolid') carregarVendas();
         });
         $('#filtro-periodo').addEventListener('change', function () { carregar(); });
 
@@ -682,6 +683,7 @@
             $('#painel-' + a).classList.toggle('hidden', a !== qual);
         });
         if (qual === 'solidcon' && !solid.carregado && !solid.carregando) carregarSolidcon();
+        if (qual === 'vendassolid' && !vend.carregado && !vend.carregando) carregarVendas();
     }
 
     /* ===================================================================
@@ -1086,6 +1088,269 @@
                 return '<tr><td>' + esc(fmt(x.dia)) + '</td><td style="text-align:right">' + esc(NUM.format(Number(x.estoque_disponivel))) +
                        '</td><td style="text-align:right">' + esc(brl(x.preco_centavos)) + '</td><td>' + (x.presente ? 'Sim' : 'Não') + '</td></tr>';
             }).join('') + '</tbody></table></div>';
+    }
+
+
+    /* ===================================================================
+     * Vendas SOLIDCON — SOMENTE LEITURA (migração 018)
+     * Sob demanda e isolado do carregar() geral. Sem a 018: aviso na aba.
+     * =================================================================== */
+    var vend = { carregado: false, carregando: false, ausente: false, erro: null,
+                 dias: [], meses: [], fam: [], syncs: [], mesFoco: null };
+    var VEND_DIAS_SEMANA = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+    var VEND_FORMATOS = [['pote', 'Pote avulso'], ['cx24', 'Caixa 24'], ['cx48', 'Caixa 48'], ['outro', 'Outros']];
+
+    // Supabase corta em 1000 linhas por requisição: busca em páginas.
+    function vendPaginar(consulta) {
+        var todos = [];
+        function pagina(ini) {
+            return consulta().range(ini, ini + 999).then(function (r) {
+                if (r.error) return { error: r.error };
+                todos = todos.concat(r.data || []);
+                if ((r.data || []).length === 1000 && todos.length < 20000) return pagina(ini + 1000);
+                return { data: todos };
+            });
+        }
+        return pagina(0);
+    }
+
+    function carregarVendas() {
+        vend.carregando = true;
+        $('#painel-vendassolid').innerHTML = '<div class="adm-card p-8 text-center text-sm" style="color:var(--adm-tinta-2)">' +
+            '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Carregando vendas do SOLIDCON…</div>';
+
+        Promise.all([
+            vendPaginar(function () { return sb.from('solidcon_vendas_por_mes').select('mes,valor_centavos,potes,dias_com_venda').order('mes', { ascending: true }); }),
+            vendPaginar(function () { return sb.from('solidcon_vendas_por_dia').select('dia,valor_centavos,potes').order('dia', { ascending: true }); }),
+            vendPaginar(function () { return sb.from('solidcon_vendas_familia_mes').select('mes,familia,nome_familia,formato,qtd,valor_centavos,potes').order('mes', { ascending: true }).order('familia', { ascending: true }).order('formato', { ascending: true }); }),
+            sb.from('solidcon_vendas_sync').select('status,coletado_em,em,mensagem').order('em', { ascending: false }).limit(100)
+        ]).then(function (rs) {
+            vend.carregando = false;
+            var falha = rs.filter(function (r) { return r.error; })[0];
+            vend.ausente = false; vend.erro = null;
+            if (falha) {
+                if (solidTabelaAusente(falha.error)) vend.ausente = true;
+                else vend.erro = String(falha.error.message || falha.error);
+                vend.carregado = false;
+            } else {
+                vend.meses = rs[0].data; vend.dias = rs[1].data; vend.fam = rs[2].data; vend.syncs = rs[3].data || [];
+                vend.carregado = true;
+                var ult = vend.meses.length ? vend.meses[vend.meses.length - 1].mes : null;
+                if (!vend.mesFoco || !vend.meses.some(function (m) { return m.mes === vend.mesFoco; })) vend.mesFoco = ult;
+            }
+            desenharVendasSolid();
+        }).catch(function (e) {
+            vend.carregando = false;
+            vend.erro = String(e && e.message || e);
+            desenharVendasSolid();
+        });
+    }
+
+    function vendNum(v) { return Number(v) || 0; }
+
+    // "IND - ALHO FRITO TEMPERIO 100G CX 24" -> "Alho Frito"
+    function vendLimparNome(n) {
+        var s = String(n == null ? '' : n)
+            .replace(/^\s*IND\s*-\s*/i, '')
+            .replace(/^\s*MP\s+/i, '')
+            .replace(/\bTEMPER(?:I)?O\b/gi, '')
+            .replace(/\b\d+([.,]\d+)?\s*(KG|G|GR|GRS|ML|L)\b/gi, '')
+            .replace(/\bCX\.?\s*\d+\b/gi, '')
+            .replace(/\bCAIXA\s*\d*\b/gi, '')
+            .replace(/\s*-\s*$/, '')
+            .replace(/\s{2,}/g, ' ').trim();
+        if (!s) s = String(n == null ? '' : n).trim();
+        return s.toLowerCase().replace(/(^|\s)(\S)/g, function (m, a, b) { return a + b.toUpperCase(); });
+    }
+
+    function vendMesRotulo(iso) { return rotuloMes(String(iso).slice(0, 10)); }
+    function vendMesAtual() {
+        var d = new Date();
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-01';
+    }
+    function vendMesAnterior(iso) {
+        var p = String(iso).split('-'), m = Number(p[1]) - 1, a = Number(p[0]);
+        if (m < 1) { m = 12; a--; }
+        return a + '-' + String(m).padStart(2, '0') + '-01';
+    }
+
+    // Barras verticais em SVG. itens: [{rot, v, parcial, dica}]; cadaRotulo: mostra 1 rótulo a cada N.
+    function vendBarras(itens, desc, cadaRotulo) {
+        if (!itens.length) return '<p class="text-sm" style="color:var(--adm-tinta-3)">Sem dados.</p>';
+        var W = 640, H = 190, pl = 46, pr = 8, pt = 8, pb = 22;
+        var max = Math.max.apply(null, itens.map(function (i) { return i.v; }).concat([1]));
+        var slot = (W - pl - pr) / itens.length, bw = Math.max(1.5, slot * 0.72);
+        var y = function (v) { return pt + (H - pt - pb) * (1 - v / max); };
+        var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto" role="img" aria-label="' + esc(desc) + '">' +
+            '<line x1="' + pl + '" y1="' + y(0) + '" x2="' + (W - pr) + '" y2="' + y(0) + '" stroke="var(--adm-borda-forte)"/>' +
+            '<line x1="' + pl + '" y1="' + y(max) + '" x2="' + (W - pr) + '" y2="' + y(max) + '" stroke="var(--adm-borda)" stroke-dasharray="3 3"/>' +
+            '<text x="' + (pl - 5) + '" y="' + (y(max) + 4) + '" text-anchor="end" font-size="10" fill="var(--adm-tinta-3)">' + esc(brlCurto(max)) + '</text>' +
+            '<text x="' + (pl - 5) + '" y="' + (y(0) + 4) + '" text-anchor="end" font-size="10" fill="var(--adm-tinta-3)">0</text>';
+        itens.forEach(function (it, i) {
+            var x = pl + i * slot + (slot - bw) / 2, h = y(0) - y(it.v);
+            out += '<rect x="' + x.toFixed(1) + '" y="' + y(it.v).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(0, h).toFixed(1) +
+                   '" rx="1.5" fill="' + (it.parcial ? 'rgba(255,255,255,.28)' : 'var(--adm-marca)') + '"><title>' + esc(it.dica) + '</title></rect>';
+            if (i % cadaRotulo === 0) {
+                out += '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle" font-size="10" fill="var(--adm-tinta-3)">' + esc(it.rot) + '</text>';
+            }
+        });
+        return out + '</svg>';
+    }
+
+    // Lista com barra horizontal proporcional (formatos, sabores).
+    function vendLista(linhas, total) {
+        if (!linhas.length) return '<p class="text-sm" style="color:var(--adm-tinta-3)">Sem vendas neste mês.</p>';
+        var max = Math.max.apply(null, linhas.map(function (l) { return l.v; }).concat([1]));
+        return linhas.map(function (l) {
+            var pct = total > 0 ? ' · ' + (l.v / total * 100).toFixed(1).replace('.', ',') + '%' : '';
+            return '<div class="mb-3"><div class="flex justify-between gap-3 text-sm mb-1">' +
+                '<span style="color:var(--adm-tinta-2)">' + esc(l.rot) + '</span>' +
+                '<span class="font-bold" style="white-space:nowrap">' + esc(brl(l.v)) + '<span class="text-xs font-normal" style="color:var(--adm-tinta-3)">' + esc(pct) + '</span></span></div>' +
+                '<div style="height:6px;border-radius:99px;background:var(--adm-borda)"><div style="height:6px;border-radius:99px;background:var(--adm-marca);width:' + (l.v / max * 100).toFixed(1) + '%"></div></div></div>';
+        }).join('');
+    }
+
+    function vendCabecalhoAtualizacao() {
+        var ok = null;
+        vend.syncs.forEach(function (s) {
+            if (s.status !== 'ok') return;
+            var t = new Date(s.coletado_em || s.em).getTime();
+            if (!ok || t > ok.t) ok = { t: t };
+        });
+        var ultima = vend.syncs[0] || null;
+        var txt = '—', alerta = '';
+        if (ok) {
+            var min = Math.max(0, Math.round((Date.now() - ok.t) / 60000));
+            txt = min < 60 ? 'há ' + min + ' min' : 'há ' + Math.floor(min / 60) + ' h' + (min % 60 ? ' ' + (min % 60) + ' min' : '');
+        } else {
+            alerta = 'Nenhuma sincronização de vendas concluída ainda.';
+        }
+        if (ultima && ultima.status === 'erro') {
+            var m = String(ultima.mensagem || 'sem detalhes');
+            alerta = 'A última sincronização de vendas falhou: ' + (m.length > 140 ? m.slice(0, 140) + '…' : m);
+        }
+        return { txt: txt, alerta: alerta };
+    }
+
+    function desenharVendasSolid() {
+        var alvo = $('#painel-vendassolid');
+        if (vend.ausente) {
+            alvo.innerHTML = cartaoVazio('Vendas ainda não instaladas',
+                'As views de vendas do SOLIDCON não existem neste banco. Aplique a migração 018 (admin/migracoes/018_solidcon_vendas.sql) para ativar esta aba.');
+            return;
+        }
+        if (vend.erro) {
+            alvo.innerHTML = '<div class="adm-card p-8"><p class="font-bold mb-2">Não foi possível carregar as vendas</p>' +
+                '<p class="text-sm mb-4" style="color:var(--adm-tinta-2)">' + esc(vend.erro) + '</p>' +
+                '<button type="button" class="adm-botao-fantasma" id="vend-tentar">Tentar de novo</button></div>';
+            $('#vend-tentar').addEventListener('click', carregarVendas);
+            return;
+        }
+        if (!vend.carregado) return;
+        if (!vend.meses.length) {
+            alvo.innerHTML = cartaoVazio('Nenhuma venda sincronizada ainda', 'Quando a rotina de vendas rodar, os números aparecem aqui.');
+            return;
+        }
+
+        var atual = vendMesAtual();
+        var total = 0, potes = 0;
+        vend.meses.forEach(function (m) { total += vendNum(m.valor_centavos); potes += vendNum(m.potes); });
+        var completos = vend.meses.filter(function (m) { return m.mes < atual; });
+        var media = completos.length ? completos.reduce(function (a, m) { return a + vendNum(m.valor_centavos); }, 0) / completos.length : 0;
+        var cab = vendCabecalhoAtualizacao();
+
+        function kpi(r, v, nota) {
+            return '<div class="adm-card p-4"><p class="adm-tile-rotulo mb-1">' + r + '</p><p class="adm-tile-valor">' + esc(v) + '</p>' +
+                   (nota ? '<p class="text-xs mt-1" style="color:var(--adm-tinta-3)">' + esc(nota) + '</p>' : '') + '</div>';
+        }
+
+        // Mês em foco
+        var foco = vend.mesFoco;
+        var mf = vend.meses.filter(function (m) { return m.mes === foco; })[0];
+        var ma = vend.meses.filter(function (m) { return m.mes === vendMesAnterior(foco); })[0];
+        var vf = mf ? vendNum(mf.valor_centavos) : 0, va = ma ? vendNum(ma.valor_centavos) : 0;
+        var variacao;
+        if (!ma || va <= 0) {
+            variacao = '<span class="text-sm" style="color:var(--adm-tinta-3)">sem mês anterior para comparar</span>';
+        } else {
+            var pct = (vf - va) / va * 100, sobe = pct >= 0;
+            variacao = '<span class="text-sm font-bold" style="color:' + (sobe ? 'var(--adm-bom)' : 'var(--adm-ruim)') + '">' +
+                '<i class="fa-solid ' + (sobe ? 'fa-arrow-up' : 'fa-arrow-down') + ' mr-1"></i>' +
+                esc((sobe ? '+' : '') + pct.toFixed(1).replace('.', ',') + '%') + '</span>' +
+                '<span class="text-xs ml-2" style="color:var(--adm-tinta-3)">vs ' + esc(vendMesRotulo(vendMesAnterior(foco))) + ' (' + esc(brl(va)) + ')</span>';
+        }
+        var parcialFoco = foco === atual;
+
+        var fm = vend.fam.filter(function (f) { return f.mes === foco; });
+        var porFormato = VEND_FORMATOS.map(function (f) {
+            return { rot: f[1], v: fm.filter(function (x) { return x.formato === f[0]; }).reduce(function (a, x) { return a + vendNum(x.valor_centavos); }, 0) };
+        });
+        var mapaSab = {};
+        fm.forEach(function (x) {
+            var k = x.familia, o = mapaSab[k] || (mapaSab[k] = { rot: vendLimparNome(x.nome_familia), v: 0 });
+            o.v += vendNum(x.valor_centavos);
+        });
+        var sabores = Object.keys(mapaSab).map(function (k) { return mapaSab[k]; })
+            .filter(function (s) { return s.v > 0; }).sort(function (a, b) { return b.v - a.v; }).slice(0, 15);
+
+        // Por mês / por dia / dia da semana
+        var itensMes = vend.meses.map(function (m) {
+            return { rot: vendMesRotulo(m.mes), v: vendNum(m.valor_centavos), parcial: m.mes >= atual,
+                     dica: vendMesRotulo(m.mes) + ': ' + brl(vendNum(m.valor_centavos)) + (m.mes >= atual ? ' (mês parcial)' : '') };
+        });
+        var ult90 = vend.dias.slice(-90);
+        var itensDia = ult90.map(function (d) {
+            var p = String(d.dia).split('-');
+            return { rot: p[2] + '/' + p[1], v: vendNum(d.valor_centavos), dica: p[2] + '/' + p[1] + '/' + p[0] + ': ' + brl(vendNum(d.valor_centavos)) };
+        });
+        var soma = [0, 0, 0, 0, 0, 0, 0], cont = [0, 0, 0, 0, 0, 0, 0];
+        vend.dias.forEach(function (d) {
+            var v = vendNum(d.valor_centavos);
+            if (v <= 0) return;
+            var q = String(d.dia).split('-'), w = new Date(Number(q[0]), Number(q[1]) - 1, Number(q[2])).getDay();
+            soma[w] += v; cont[w]++;
+        });
+        var itensSemana = [1, 2, 3, 4, 5, 6, 0].map(function (w) {
+            var v = cont[w] ? soma[w] / cont[w] : 0;
+            return { rot: VEND_DIAS_SEMANA[w], v: v, dica: VEND_DIAS_SEMANA[w] + ': média ' + brl(Math.round(v)) + ' (' + cont[w] + ' dias com venda)' };
+        });
+
+        function cartao(titulo, sub, corpo) {
+            return '<div class="adm-card p-5"><p class="font-bold">' + esc(titulo) + '</p>' +
+                   '<p class="text-xs mb-3" style="color:var(--adm-tinta-3)">' + esc(sub) + '</p>' + corpo + '</div>';
+        }
+
+        alvo.innerHTML =
+            '<div class="flex items-center gap-2 mb-3 text-sm" style="color:var(--adm-tinta-2)"><i class="fa-regular fa-clock"></i><span>Atualizado ' + esc(cab.txt) + '</span></div>' +
+            (cab.alerta ? '<div class="adm-card p-4 mb-3 text-sm" role="alert" style="border-color:rgba(239,68,68,.45)"><i class="fa-solid fa-triangle-exclamation mr-2" style="color:#FCA5A5"></i>' + esc(cab.alerta) + '</div>' : '') +
+            '<div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">' +
+                kpi('Total no período', brl(total), vendMesRotulo(vend.meses[0].mes) + ' a ' + vendMesRotulo(vend.meses[vend.meses.length - 1].mes)) +
+                kpi('Média por mês completo', completos.length ? brl(Math.round(media)) : '—', completos.length + ' meses completos') +
+                kpi('Potes vendidos', NUM.format(Math.round(potes)), 'caixas contadas em potes') +
+                kpi('Meses no histórico', NUM.format(vend.meses.length), 'mês corrente é parcial') +
+            '</div>' +
+            '<div class="adm-card p-5 mb-5"><div class="flex items-center flex-wrap gap-3 mb-3">' +
+                '<label for="vend-mes" class="adm-tile-rotulo">Mês em foco</label>' +
+                '<select id="vend-mes" class="adm-input" style="width:auto;padding:.45rem .7rem">' +
+                    vend.meses.slice().reverse().map(function (m) {
+                        return '<option value="' + esc(m.mes) + '"' + (m.mes === foco ? ' selected' : '') + '>' + esc(vendMesRotulo(m.mes)) + '</option>';
+                    }).join('') + '</select></div>' +
+                '<p class="adm-heroi">' + esc(brl(vf)) + '</p>' +
+                '<div class="mt-1">' + variacao + '</div>' +
+                (parcialFoco ? '<p class="text-xs mt-2" style="color:var(--adm-tinta-3)">Mês em andamento: a comparação é com o mês anterior inteiro.</p>' : '') +
+            '</div>' +
+            '<div class="grid lg:grid-cols-2 gap-5 mb-5">' +
+                cartao('Por formato', 'Vendas do mês em foco', vendLista(porFormato.filter(function (f) { return f.v > 0; }), vf)) +
+                cartao('Top 15 sabores', 'Vendas do mês em foco', vendLista(sabores, vf)) +
+            '</div>' +
+            '<div class="grid gap-5">' +
+                cartao('Vendas por mês', 'Mês corrente em cinza (parcial)', vendBarras(itensMes, 'Vendas por mês em reais', 1)) +
+                cartao('Vendas por dia', 'Últimos 90 dias', vendBarras(itensDia, 'Vendas por dia nos últimos 90 dias em reais', 10)) +
+                cartao('Média por dia da semana', 'Só dias com venda, em todo o histórico', vendBarras(itensSemana, 'Média de vendas por dia da semana em reais', 1)) +
+            '</div>' +
+            '<p class="text-xs mt-4" style="color:var(--adm-tinta-3)">Somente leitura. Valores do ERP SOLIDCON, em reais.</p>';
+
+        $('#vend-mes').addEventListener('change', function (ev) { vend.mesFoco = ev.target.value; desenharVendasSolid(); });
     }
 
 

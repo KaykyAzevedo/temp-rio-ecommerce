@@ -343,3 +343,103 @@ Revise o SQL gerado antes de executar como owner. Não usa CASCADE. Isso perde
 histórico, eventos e limite configurado; o espelho, log de sync e autorizações
 da 012 permanecem. Reaplicar 017 começa a coletar novamente, sem reconstruir
 histórico perdido. O retorno da RPC segue compatível com o script.
+
+
+## 018 — Vendas diárias SOLIDCON
+
+Entrega preparada para revisão, **não aplicada**. Requer 012 e 017 completas,
+as tabelas/funções delas e os helpers de papéis de produção; preflight aborta
+com mensagem clara. Não reaplicar SQL base, 012 ou 017. Número 018 não colide
+com as 013–016 do outro repo; nomes novos usam `solidcon_vendas_` ou
+`solidcon_receber_vendas`.
+
+`solidcon_vendas_dia` tem PK `(dia,ean)`, metadados de produto/formato/família,
+quantidade numeric, líquido/bruto/desconto em centavos bigint e instante de
+coleta. `solidcon_vendas_sync` registra ok/erro por dia, linhas, valor total,
+coleta, UUID, mensagem controlada e horário do banco. Não altera o espelho de
+estoque, eventos, histórico ou suas RPCs.
+
+`solidcon_receber_vendas(p_dia date,p_itens jsonb,p_coletado_em timestamptz,
+p_execucao_id uuid)` é SECURITY DEFINER com search_path pg_catalog e nomes
+qualificados. Exige UUID de usuário em integracoes_autorizadas. EXECUTE somente
+authenticated. Lock próprio `(5100,18)`, independente do estoque `(5100,4)`.
+Valida dia entre hoje-400 e hoje em São Paulo, array de até 2000 EANs/4 MiB,
+chaves/tipos, EAN textual, quantidades/valores não negativos, fatores 1/24/48
+ou NULL, família NULL ou 12 dígitos, dinheiro/total dentro de bigint.
+Coleta é recente (últimas 24h, até 5min no futuro), diferente da data histórica
+das vendas. Rejeita coleta anterior/igual ao último ok **daquele dia**, UUID
+de sucesso já usado em qualquer dia, EAN duplicado e `[]` sobre dia com linhas.
+Não há exceção para apagar dia existente com resposta vazia nesta fase.
+
+Somente após validar, substitui o dia inteiro com DELETE+INSERT e log ok em uma
+transação. Rejeições retornam JSON status erro/motivo e gravam apenas log erro;
+dados anteriores permanecem. Erro SQL inesperado reverte a transação; nesse
+caso, ou em falha do GET, o script registra o erro no arquivo local.
+Novo dia vazio é aceito com log ok/zero e sem linhas na tabela de vendas.
+Não há expurgo automático das vendas/logs nesta fase; a janela limita a escrita.
+
+RLS: SELECT só equipe nas duas tabelas, sem escrita direta, inclusive admin.
+Três views com security_invoker e SELECT somente authenticated preservam RLS:
+`solidcon_vendas_por_dia`, `solidcon_vendas_por_mes` e
+`solidcon_vendas_familia_mes`. A conta de sync só executa a RPC autorizada,
+sem leitura do painel. Agregados de centavos usam numeric (SUM de bigint).
+
+O coletor mantém o ciclo de estoque e depois tenta vendas de HOJE e ONTEM,
+inclusive quando o estoque falha. Novo endpoint permitido, somente GET:
+
+```text
+http://localhost:5100/api/Vendas/resumo-produtos-data?idFilial=4&data=YYYY-MM-DD
+```
+
+Data é gerada pelo script em São Paulo; host/porta, método e rota são fixos.
+Sem proxy/redirect; timeout 60s. Usa o catálogo das duas consultas do ciclo
+para nome, categoria, fator e família. Se leitura/filial do catálogo falhar,
+mantém valores de vendas, envia nome/categoria NULL, formato outro e fator/
+família NULL. Metadados podem ser reconstruídos no próximo sucesso; não são
+inventados a partir de preço ou do tamanho do EAN.
+
+`-BackfillDias N` (1..400) processa N datas, incluindo hoje, do mais antigo ao
+mais novo. Não envia estoque nem muda seu estado local; faz os dois GETs de
+catálogo só para enriquecer, depois GET/RPC de vendas por dia. Pausa 700ms entre
+dias com GET real, continua após falha de um dia. UUID novo por envio de dia.
+Sem nova configuração/segredo. Em modo teste, só arquivos; detalhes e comandos
+em `integracao/solidcon/LEIAME.md`. Não há importação de arquivo em modo real.
+
+Códigos: 0 = ambos os fluxos OK (ou só vendas OK em backfill); 1 = configuração,
+mutex ou estoque falhou; 3 = estoque OK/ignorado e vendas falhou. Se ambos
+falharem, prevalece 1. Vendas nunca desfazem um sucesso de estoque.
+
+### Validação da 018
+
+Parser PS5.1 e PostgreSQL/PLpgSQL; regressão de estoque; fluxos HTTP/RPC
+simulados sem rede; PostgreSQL 18 local isolado (substituição, vazio, limites,
+ordem, UUID, tipos, RLS/views, rollback após DELETE, reaplicação). Carga dos
+arquivos normalizados pelas 180 chamadas RPC **locais** conferida nas 3 views:
+registros, datas, centavos, unidades e potes equivalentes idênticos à origem
+(valores comerciais ficam fora do repositório, que é público). A coleta original consultou 180 dias;
+o arquivo só lista datas com vendas e não permite distinguir falha original
+de dia sem linha. Vazios inferidos do arquivo são usados somente no teste.
+Sem execução em Supabase, ERP ou servidor. Nenhuma credencial no repo.
+
+### Como desfazer a 018
+
+Antes de implantação futura, guardar cópia do script anterior à 018. Para
+desfazer, pausar a tarefa, restaurar essa cópia e executar como owner:
+
+```sql
+begin;
+select pg_catalog.pg_advisory_xact_lock(5100,18);
+drop view if exists public.solidcon_vendas_familia_mes;
+drop view if exists public.solidcon_vendas_por_mes;
+drop view if exists public.solidcon_vendas_por_dia;
+drop function if exists public.solidcon_receber_vendas(date,jsonb,timestamptz,uuid);
+drop table if exists public.solidcon_vendas_dia;
+drop table if exists public.solidcon_vendas_sync;
+commit;
+```
+
+Sem CASCADE. Perde vendas e logs, preserva todos os objetos/dados 012/017.
+Retomar a tarefa com o script anterior. Se mantiver o script 018 com a RPC
+removida, o estoque continua funcionando, mas as vendas falham e saem com 3.
+Nenhuma tarefa, aplicação de SQL ou troca do script do servidor foi realizada
+nesta entrega; aguardar revisão e o retorno da usuária.

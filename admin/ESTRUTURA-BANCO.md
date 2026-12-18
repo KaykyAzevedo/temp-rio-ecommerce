@@ -487,3 +487,86 @@ Rollback: pausar a tarefa, restaurar só a RPC da 012 e remover RPC de limite e
 as três tabelas da 017 na mesma transação, sem CASCADE. O gerador PowerShell
 completo está na seção 017 de `admin/migracoes/LEIAME.md`. Perde histórico,
 eventos e configuração; mantém espelho/log/autorizações e o script.
+
+
+## 018 — Vendas diárias, formatos e famílias SOLIDCON
+
+Extensão independente do estoque/eventos 012/017, com preflight dessas duas
+migrações e dos helpers de papéis. Não modifica suas tabelas ou RPCs.
+
+| Objeto | Dados/uso |
+|---|---|
+| `solidcon_vendas_dia` | PK `(dia date,ean text)`; nome/categoria text NULL; formato pote/cx24/cx48/outro; potes_por_unidade integer NULL; familia text NULL; qtd numeric; valor_centavos, valor_bruto_centavos, desconto_centavos bigint; coletado_em timestamptz |
+| `solidcon_vendas_sync` | id bigint identity; dia, status ok/erro, linhas, valor_total_centavos bigint, coletado_em, execucao_id uuid, mensagem text, em timestamptz |
+| `solidcon_receber_vendas(date,jsonb,timestamptz,uuid)` | Autorização da integração, validação, ordem e substituição atômica de um dia |
+| `solidcon_vendas_por_dia` | dia, soma do líquido em centavos, potes equivalentes conhecidos |
+| `solidcon_vendas_por_mes` | mes (primeiro dia), líquido, potes, dias distintos com qtd>0 ou líquido>0 |
+| `solidcon_vendas_familia_mes` | mes, família, nome_familia, formato, qtd, líquido e potes |
+
+RLS nas duas tabelas: SELECT somente eh_equipe; nenhuma escrita direta para
+anon/authenticated, nem admin. Views security_invoker, SELECT authenticated;
+quem não é equipe lê zero linhas. RPC SECURITY DEFINER, pg_catalog, schemas
+explícitos, EXECUTE authenticated e whitelist integracoes_autorizadas.
+Lock próprio `(5100,18)`; não disputa o lock de estoque `(5100,4)`.
+
+O dia aceita hoje-400..hoje, referência America/Sao_Paulo. Máximo 2000 itens/
+4 MiB, valores não negativos, EANs textuais únicos. Coleta deve estar nas últimas
+24h e no máximo 5min à frente; nunca confundir data da coleta com dia da venda.
+Sob lock, verifica o último sucesso **por dia** e UUID aceito global. Depois
+DELETE+INSERT substitui todas as linhas daquele dia. Um erro reverte tudo.
+`[]` é permitido para dia sem linhas e rejeitado se o dia já tinha vendas,
+mesmo se o vazio for legítimo; não há override nesta fase.
+Rejeição só grava log erro com motivo controlado e retorna status erro; não
+atualiza a referência aceita nem os dados. Falha antes da RPC fica no log local.
+Não há retenção automática das vendas/logs nesta entrega.
+
+Enriquecimento usa as duas respostas GetProdutos do ciclo, inclusive categorias
+que não entram no espelho de caixas. Busca por codigo_ean, depois id_produto,
+ou cdProduto no retorno bruto. EAN/código interno retornado pela venda continua
+como texto original; zeros textuais são preservados. Aliases não somam estoque
+e metadados conflitantes não são resolvidos pela última linha: ficam sem mapa.
+
+| Categoria ERP | Formato | Potes por unidade |
+|---|---|---|
+| TEMPERO - MATÉRIA PRIMA EM PROCESSO | pote | 1 |
+| TEMPERO - CAIXA 24 UN | cx24 | 24 |
+| TEMPERO - CAIXA 48 UN | cx48 | 48 |
+| Outras ou sem correspondência | outro | NULL |
+
+A variante MATÉRIA com U+FFFD já quebrada na API também é reconhecida, sem
+reescrever nome/categoria. Família: EAN13 de pote perde o último dígito;
+GTIN14 de caixa usa os 12 dígitos das posições 2..13. Ao resolver código interno,
+pode usar a família de um EAN do catálogo se inequívoca. Fora desses casos,
+família fica NULL. Não inferir embalagem desconhecida só pelo tamanho do EAN.
+Valores entram nas somas mesmo quando formato é outro; potes desses itens
+não são estimados (contribuem zero no agregado de potes conhecidos).
+
+Nome da família prioriza o nome mais recente de um pote vendido daquela família
+quando houver nos dados; senão usa nome de item. Sem família, a view agrupa por
+`ean:identificador` para não fundir todos os desconhecidos no mesmo grupo;
+sem nome, usa essa chave. SUM de dinheiro/quantidades é numeric, sem ponto
+flutuante. Dias vazios não criam linha nas views: o painel deve preencher lacunas.
+
+Hoje/ontem são coletados após estoque, sucesso ou falha. Falha na leitura do
+catálogo não cancela vendas: nome/categoria/fator/família NULL, formato outro.
+Um sucesso posterior reclassifica o dia ao substituir seus dados. Isso pode
+deixar o agregado de potes temporariamente incompleto, preservando receita.
+Cada dia tem UUID e coletado_em próprios; falhas de vendas não alteram estoque.
+Código 3 identifica só vendas falhando com estoque OK; 1 prevalece se estoque
+falhar; 0 só quando os fluxos executados terminam OK.
+
+Backfill manual N=1..400 não envia estoque: lê catálogo para enriquecer e
+consulta/envia N datas, incluindo hoje, com pausa 700ms entre GETs de dias.
+Modo teste nunca chama Supabase; ArquivoVendas aceita o array bruto ou o array
+histórico dia/ean/qtd/valor/valor_bruto/desconto. Com arquivos, vazios inferidos
+são apenas um recurso de teste; modo real recusa todos os arquivos de entrada.
+
+QA com amostra real de 180 dias: totais conferidos linha a linha contra a origem
+(valores comerciais ficam fora do repositório, que é público). Alguns
+identificadores ficaram sem catálogo nas amostras; a receita é preservada.
+Testado no PostgreSQL 18 local isolado, inclusive carga completa e views,
+RLS/ordem/vazio/substituição/rollback, sem acessar produção.
+
+Rollback e ordem de implantação futura: seção 018 de admin/migracoes/LEIAME.md.
+Remover views, RPC e as duas tabelas (sem CASCADE) perde só vendas/logs; restaurar
+o script pré-018. Objetos 012/017 e dados de estoque/eventos permanecem intactos.
